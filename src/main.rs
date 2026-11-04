@@ -8,8 +8,9 @@
 //!   virt run [--top=<TOP>] [--build-dir=<DIR>] [binary flags...]
 //!       Builds (if the binary is missing or stale) and runs it.
 //!
-//! The top module defaults to `[prog] top` from Virdant.toml (e.g.
-//! `top::Top` → the simple name `Top`); `--top` overrides it.
+//! The top module defaults to `[prog] top` from virdant.toml (its FQN,
+//! e.g. `top::Top`); `--top` overrides it.  Verilog modules are emitted
+//! under their qualified names, so the toolchain takes the FQN.
 //!
 //! Which board the simulator emulates is decided by the platform the top
 //! module implements (its `for` clause), read back from the manifest
@@ -66,6 +67,13 @@ fn build(args: &[String]) {
 
     let top = resolve_top(top);
     build_with(&top, &build_dir);
+}
+
+/// The simulator binary's name: the top module's simple name.  The
+/// Verilog module is emitted under its qualified name, but the binary
+/// path stays simple (and `::` would be unreadable in make targets).
+fn binary_name(top: &str) -> String {
+    top.rsplit("::").next().unwrap_or(top).to_string()
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -325,7 +333,7 @@ fn build_with(top: &str, build_dir: &Path) {
             true
         })
         .collect();
-    let out = build_dir.join(top);
+    let out = build_dir.join(binary_name(top));
     let mut cmd = Command::new("g++");
     cmd.arg("-O2")
         .arg("-I").arg(&mdir)
@@ -378,7 +386,7 @@ fn run(args: &[String]) {
     }
 
     let top = resolve_top(top);
-    let bin = build_dir.join(&top);
+    let bin = build_dir.join(binary_name(&top));
 
     if needs_rebuild(&bin, &build_dir) {
         build_with(&top, &build_dir);
@@ -452,30 +460,27 @@ fn mtime(p: &Path) -> SystemTime {
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Resolve the top module's simple (Verilog) name: `--top` overrides;
-/// otherwise `[prog] top` from Virdant.toml (FQN `top::Top` → `Top`).
+/// otherwise `[prog] top` from virdant.toml (the FQN, e.g. `top::Top`).
+/// Verilog modules are emitted under their qualified names, so the
+/// top's FQN is what verilator's `--top-module` expects.
 fn resolve_top(override_top: Option<String>) -> String {
-    let fqn = match override_top {
+    match override_top {
         Some(t) => t,
         None => match read_prog_top(Path::new(".")) {
             Some(t) => t,
             None => {
                 eprintln!(
-                    "virt: no --top given and Virdant.toml is missing [prog] top"
+                    "virt: no --top given and virdant.toml is missing [prog] top"
                 );
                 std::process::exit(2);
             }
         },
-    };
-    simple_name(&fqn)
-}
-
-fn simple_name(fqn: &str) -> String {
-    fqn.rsplit("::").next().unwrap_or(fqn).to_string()
+    }
 }
 
 /// Minimal TOML scan for `[prog] top = "..."` (std-only; no toml crate).
 fn read_prog_top(cwd: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(cwd.join("Virdant.toml")).ok()?;
+    let text = std::fs::read_to_string(cwd.join("virdant.toml")).ok()?;
     let mut in_prog = false;
     for line in text.lines() {
         let t = line.trim();

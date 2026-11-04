@@ -26,7 +26,7 @@ virt run                  # build (if stale) and run; flags pass through
 ./build/MyTop             # or run the binary directly
 ```
 
-`--top` defaults to `[prog] top` from Virdant.toml (e.g. `top::Top` → the
+`--top` defaults to `[prog] top` from virdant.toml (e.g. `top::Top` → the
 simple name `Top`); the flag overrides it.  `virt run` rebuilds when the
 binary is missing or older than any `src/*.vir` / `ext/*.sv` or the
 harness; unknown flags are passed to the simulator binary.
