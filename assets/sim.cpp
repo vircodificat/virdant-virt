@@ -18,6 +18,8 @@
 //   incoming rx     : Bit   -> top->rx
 //   outgoing exit    : Valid[Word[8]] -> top->exit (10 bits: [1:0] tag,
 //     [9:2] payload; tag 2'b10 = @Valid(n), 2'b01 = @Invalid())
+//   outgoing debug   : Valid[Word[8]] -> top->debug (same packing; a
+//     @Valid(ch) on a clock tick prints ch as an ASCII char on stderr)
 //   outgoing spi_ck : Bit   -> top->spi_ck
 //   outgoing spi_cs : Bit   -> top->spi_cs
 //   outgoing spi_mosi : Bit -> top->spi_mosi
@@ -27,6 +29,11 @@
 // it reads @Valid(n) on a clock tick, the simulator exits with exit code
 // n.  Reaching the --cycles cap without an exit request exits with code
 // 124 (so test harnesses can tell a hang from a pass).
+//
+// Pacing: like `vir run`, the simulation is paced to real time by
+// default (simulated time tracks the wall clock); `--fps-no-cap` runs
+// it as fast as possible, and `--fps` reports the average clock
+// frequency achieved (MHz) when the run ends.
 
 #include "Vvirt.h"
 #include "verilated.h"
@@ -36,8 +43,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <chrono>
 #include <deque>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -68,6 +77,59 @@ static uint64_t sim_time_ps = 0;
 double sc_time_stamp() { return (double)sim_time_ps; }
 
 // ─────────────────────────────────────────────────────────────────────────
+// Real-time pacing (--fps-no-cap) and the --fps frequency report
+// ─────────────────────────────────────────────────────────────────────────
+//
+// Mirrors `vir run`: simulated time is paced to real time by default
+// (the main loop sleeps whenever it runs ahead of the wall clock);
+// `--fps-no-cap` removes the cap and runs as fast as possible.  With
+// `--fps`, the average clock frequency achieved (MHz) is reported when
+// the run ends — naturally or via Ctrl+C.
+
+static bool fps_report = false;  // --fps
+static bool fps_no_cap = false;  // --fps-no-cap
+static std::chrono::steady_clock::time_point fps_start = std::chrono::steady_clock::now();
+static uint64_t fps_cycles = 0;  // cycles completed so far (sigint-safe)
+
+// Sleep until simulated time catches up with wall time (a no-op with
+// --fps-no-cap).  The wall clock is only consulted once per millisecond
+// of simulated time (not once per cycle: a per-cycle steady_clock::now()
+// costs real nanoseconds and the loop often cannot keep up with real
+// time anyway); between checks the loop may run up to ~2 ms of
+// simulated time ahead of the wall clock, which no interactive use
+// (UART, monitor) can notice.  The 1 ms of slack keeps tiny catch-ups
+// from churning the scheduler.
+static uint64_t next_pace_target_ns = 0;
+static void pace(void) {
+    if (fps_no_cap) return;
+    uint64_t target_ns = sim_time_ps / 1000;
+    if (target_ns < next_pace_target_ns) return;
+    next_pace_target_ns = target_ns + 1'000'000ull;
+    uint64_t elapsed_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - fps_start).count();
+    if (target_ns > elapsed_ns + 1'000'000ull) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(target_ns - elapsed_ns));
+    }
+}
+
+// Print the --fps summary (the average clock frequency in MHz) after
+// the simulation loop ends.  Writes straight to stdout (dprintf) so it
+// works even when stdout has been redirected oddly.
+static void report_fps(void) {
+    if (!fps_report) return;
+    double secs = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - fps_start).count();
+    if (fps_cycles == 0 || secs <= 0.0) return;
+    double mhz = (double)fps_cycles / secs / 1e6;
+    char buf[32];
+    snprintf(buf, sizeof buf, "%.4f", mhz);
+    std::string s(buf);
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    dprintf(STDOUT_FILENO, "Average clock frequency: %s MHz\n", s.c_str());
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Terminal raw mode (so keystrokes go straight to the simulated UART)
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -82,6 +144,9 @@ static void restore_term() {
 }
 
 extern "C" void sigint_handler(int) {
+    // --fps: report even when interrupted (matches vir run's graceful
+    // Ctrl+C shutdown).
+    report_fps();
     restore_term();
     _exit(0);
 }
@@ -362,8 +427,12 @@ int main(int argc, char** argv) {
             max_cycles = strtoull(value_of("--cycles", i).c_str(), nullptr, 0);
         } else if (a == "--trace") {
             trace = true;
+        } else if (a == "--fps") {
+            fps_report = true;
+        } else if (a == "--fps-no-cap") {
+            fps_no_cap = true;
         } else if (a == "-h" || a == "--help") {
-            printf("usage: %s [--flash=<FILE>] [--vcd=<FILE>] [--trace] [--cycles=<N>]\n", argv[0]);
+            printf("usage: %s [--flash=<FILE>] [--vcd=<FILE>] [--trace] [--cycles=<N>] [--fps] [--fps-no-cap]\n", argv[0]);
             return 0;
         }
         // Unknown flags are ignored (Verilator also consumes +args).
@@ -419,12 +488,47 @@ int main(int argc, char** argv) {
     int exit_code = 0;
     bool exit_requested = false;
 
+    // ── Debug output (virt::Virt `debug` port) ──
+    // Valid[Word[8]] packs as tag [1:0] + payload [9:2]; tag 2'b10 is
+    // @Valid.  A @Valid(ch) on a clock tick prints ch as an ASCII
+    // character on stderr.
+    auto emit_debug = [&]() {
+        if ((top->debug & 0x3) == 0x2) {
+            int ch = (int)((top->debug >> 2) & 0xFF);
+            fputc(ch, stderr);
+            if (trace) {
+                fprintf(stderr, "[virt debug %llu] 0x%02X\n",
+                        (unsigned long long)cycles, ch);
+            }
+        }
+    };
+
     // Termination: the `exit` port (@Valid(n) exits with code n), the
     // --cycles cap (124), $finish, or Ctrl+C (interactive).  There is no
     // stdin-EOF exit: per the platform contract the simulation runs for
     // as long as `exit` is @Invalid().
 
+    // ── Initial sample (the design's state before the first posedge) ──
+    // The per-cycle sampling below runs only after each posedge, so an
+    // output presented in the initial state — before any clock edge —
+    // would never be observed (e.g. a counter whose output changes on
+    // the very first posedge).  Evaluate once with the clock low and
+    // sample here as well.  `cycles` is still 0, so a trace line for
+    // this sample shares its cycle number with the first post-posedge
+    // sample.
+    top->clock = 0;
+    top->eval();
+    emit_debug();
+
+    // The --fps elapsed-time baseline (matches vir run: measured from
+    // the start of the stepping loop, not process start).
+    fps_start = std::chrono::steady_clock::now();
+
     for (;;) {
+        // ── Real-time pacing (--fps-no-cap removes the cap) ──
+        pace();
+        fps_cycles = cycles;
+
         // ── Low phase ──
         top->clock = 0;
         top->rx       = uart_rx.pin;
@@ -446,6 +550,14 @@ int main(int argc, char** argv) {
         uart_tx.cycle(top->tx);
         if (cycles % stdin_poll_interval == 0) uart_rx.poll_stdin();
         uart_rx.cycle(); // computes uart_rx.pin for the next cycle
+
+        // ── Debug output (virt::Virt `debug` port) ──
+        // Valid[Word[8]] packs as tag [1:0] + payload [9:2]; tag 2'b10
+        // is @Valid.  A @Valid(ch) on a clock tick prints ch as an
+        // ASCII character on stderr.  Sampled before the exit check so
+        // a byte offered in the same cycle as the exit request is not
+        // dropped.
+        emit_debug();
 
         // ── Exit request (virt::Virt `exit` port) ──
         // Valid[Word[8]] packs as tag [1:0] + payload [9:2]; tag 2'b10
@@ -472,6 +584,10 @@ int main(int argc, char** argv) {
     }
     top->final();
     delete top;
+
+    // --fps: report the average clock frequency achieved (no-op without
+    // the flag, or when the run was too short to measure).
+    report_fps();
 
     // Distinct status for hitting the cycle cap without an exit request,
     // so test drivers can distinguish a hang (124) from a clean run (0).

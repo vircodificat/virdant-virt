@@ -48,6 +48,12 @@ The produced binary is named `build/${TOP}`.
 | `--cycles=<N>` | Stop after N emulated clock cycles. |
 | `--vcd=<FILE>` | Record a VCD waveform trace. |
 | `--trace` | Log device traffic (SPI transactions, UART bytes) to stderr. |
+| `--fps` | On exit, report the average clock frequency achieved (MHz). |
+| `--fps-no-cap` | Run as fast as possible instead of pacing to real time. |
+
+Like `vir run`, the simulation is paced to real time by default
+(simulated time tracks the wall clock; `--fps` reports how close to the
+platform clock the run actually got).
 
 ### Exit status
 
