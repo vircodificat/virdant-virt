@@ -302,6 +302,9 @@ fn build_with(top: &str, build_dir: &Path) {
     // --trace emits VerilatedVcdC support so the harness can record VCDs
     // with --vcd=; verilated_vcd_c.o is left loose in the Mdir alongside the
     // other runtime objects.
+    // --public-flat-rw registers every signal in Verilator's runtime
+    // scope tables, so the harness can find memories by hierarchical
+    // name at startup and load them with --memory (like `vir run`).
     cmd.arg("--sv")
         .arg("--cc")
         .args(&sv_files)
@@ -310,6 +313,7 @@ fn build_with(top: &str, build_dir: &Path) {
         .arg("--top-module").arg(top)
         .arg("--build")
         .arg("--trace")
+        .arg("--public-flat-rw")
         .arg("-Wno-UNOPTFLAT");
     eprintln!("virt: running verilator...");
     run_tool(cmd, "verilator");
@@ -349,6 +353,10 @@ fn build_with(top: &str, build_dir: &Path) {
             cmd.arg(&flag);
         }
     }
+    // The harness resolves --memory paths against the top module's FQN
+    // (component paths are rooted at the top instance `top.`); bake it
+    // in at link time so the binary is self-contained.
+    cmd.arg(&format!("-DVIRT_TOP_NAME=\"{}\"", top));
     cmd.arg(&sim_cpp);
     if let Board::VirtVga = board {
         for flag in sdl2_flags("--libs") {
@@ -361,7 +369,21 @@ fn build_with(top: &str, build_dir: &Path) {
     eprintln!("virt: linking {}...", out.display());
     run_tool(cmd, "g++");
 
+    // Stamp the build with the flags this binary was built with, so
+    // `virt run` can tell when a flag change (e.g. --public-flat-rw)
+    // requires a rebuild even though no source changed.
+    if let Err(e) = std::fs::write(build_dir.join("virt_flags"), build_flags_stamp()) {
+        eprintln!("virt: cannot write build flag stamp: {e}");
+        std::process::exit(1);
+    }
+
     eprintln!("virt: built {}", out.display());
+}
+
+/// The build flags a simulator binary needs to have been built with.
+/// `needs_rebuild` compares this stamp against build/virt_flags.
+fn build_flags_stamp() -> &'static str {
+    "--public-flat-rw (required for --memory)\n"
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -415,6 +437,13 @@ fn run(args: &[String]) {
 fn needs_rebuild(bin: &Path, build_dir: &Path) -> bool {
     if !bin.is_file() {
         return true;
+    }
+
+    // A binary built with different build flags (see
+    // build_flags_stamp) cannot gain them by waiting: rebuild.
+    match std::fs::read_to_string(build_dir.join("virt_flags")) {
+        Ok(stamp) if stamp == build_flags_stamp() => {}
+        _ => return true,
     }
 
     // Which harness this binary was built from (which board it

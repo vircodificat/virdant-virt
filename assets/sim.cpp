@@ -8,6 +8,10 @@
 //     standard `0x03` READ command, continuously, with auto-incrementing
 //     address until CS deasserts.  Preload with --flash=<FILE>.
 //
+// Memories inside the design can be preloaded at startup with
+// --memory/-m PATH:FILE (like `vir run`'s --memory), overriding any
+// @image annotation baked into the generated Verilog.
+//
 // The compiled design is always instantiated as class `Vvirt` because
 // `virt build` passes Verilator `--prefix Vvirt`.  The harness therefore
 // works for any top module name, as long as the top conforms to the
@@ -37,6 +41,7 @@
 
 #include "Vvirt.h"
 #include "verilated.h"
+#include "verilated_sym_props.h"
 #include "verilated_vcd_c.h"
 
 #include <cstdio>
@@ -394,6 +399,149 @@ struct UartRx {
 };
 
 // ─────────────────────────────────────────────────────────────────────────
+// Memory image overrides (--memory PATH:FILE, like `vir run`)
+// ─────────────────────────────────────────────────────────────────────────
+//
+// Each override preloads the memory at component path PATH (e.g.
+// `top.cpu.ram`) with the raw binary FILE, replacing whatever image
+// annotation was baked into the generated Verilog at `vir build` time.
+//
+// PATH is resolved against the design hierarchy: the leading `top`
+// instance maps to the top module (its FQN, baked in as VIRT_TOP_NAME
+// by `virt build`), and the remaining components name module instances
+// down to the memory.  The memory itself is found through Verilator's
+// runtime scope tables, which only exist when the model was built with
+// --public-flat-rw — `virt build` passes that flag; an older binary
+// errors out below with a hint to rebuild.
+
+#ifndef VIRT_TOP_NAME
+#error "VIRT_TOP_NAME must be defined (virt build passes -DVIRT_TOP_NAME=\"<top FQN>\")"
+#endif
+
+// Load FILE's raw bytes into the memory at component path PATH,
+// replacing whatever the generated initial blocks put there: the whole
+// memory is zeroed, then words are packed from FILE's bytes exactly
+// like Virdant's `@image` format (bytes packed big-endian into words
+// of the memory's width, in declaration order; a trailing partial word
+// is left-aligned).  Words past the file's end read 0 (vir run fills
+// them pseudorandomly; zeros keep the simulator deterministic).
+static void load_memory_override(Vvirt* top, const std::string& path,
+                                 const std::string& file, bool trace) {
+    if (path == "top" || path.rfind("top.", 0) != 0 || path.back() == '.') {
+        fprintf(stderr,
+                "virt: --memory: PATH must be a component path beginning with 'top.'"
+                " (got '%s')\n",
+                path.c_str());
+        exit(1);
+    }
+
+    // PATH minus the leading `top` instance: `top.cpu.ram` names the
+    // memory `ram` under scope "<VIRT_TOP_NAME>.cpu".
+    std::vector<std::string> parts;
+    for (size_t start = 4; start < path.size();) {
+        size_t dot = path.find('.', start);
+        if (dot == std::string::npos) dot = path.size();
+        std::string part = path.substr(start, dot - start);
+        if (part.empty()) {
+            fprintf(stderr,
+                    "virt: --memory: PATH must be a component path beginning with 'top.'"
+                    " (got '%s')\n",
+                    path.c_str());
+            exit(1);
+        }
+        parts.push_back(part);
+        start = dot + 1;
+    }
+    std::string varname = parts.back();
+    parts.pop_back();
+    std::string scope_name = std::string(top->name()) + "." + VIRT_TOP_NAME;
+    for (const std::string& part : parts) scope_name += "." + part;
+
+    const VerilatedScope* scope = top->contextp()->scopeFind(scope_name.c_str());
+    if (!scope) {
+        fprintf(stderr, "virt: --memory '%s:%s': no component at path '%s'\n",
+                path.c_str(), file.c_str(), path.c_str());
+        exit(1);
+    }
+    const VerilatedVar* var = scope->varFind(varname.c_str());
+    if (!var) {
+        fprintf(stderr,
+                "virt: --memory '%s:%s': no memory named '%s' at '%s'\n"
+                "virt: (if the memory exists, the simulator binary may predate --memory"
+                " support — run `virt build` to rebuild)\n",
+                path.c_str(), file.c_str(), varname.c_str(), scope_name.c_str());
+        exit(1);
+    }
+    if (var->udims() != 1 || var->pdims() != 1 || var->vltype() == VLVT_WDATA) {
+        // Virdant memories are 1-D words; widths over 64 bits cannot be
+        // packed from raw bytes (the same limit `vir run` hits).
+        fprintf(stderr,
+                "virt: --memory '%s:%s': not a simple 1-D memory of at most 64-bit words\n",
+                path.c_str(), file.c_str());
+        exit(1);
+    }
+
+    const VerilatedRange& range = var->unpackedRanges()[0];
+    const uint32_t width = var->entBits();           // packed word width, bits
+    const uint32_t entsz = var->entSize();           // bytes per word
+    const uint32_t depth = (uint32_t)range.elements();
+
+    FILE* f = fopen(file.c_str(), "rb");
+    if (!f) {
+        fprintf(stderr, "virt: --memory '%s:%s': cannot open image file\n",
+                path.c_str(), file.c_str());
+        exit(1);
+    }
+    std::vector<uint8_t> bytes;
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + n);
+    bool read_err = ferror(f);
+    fclose(f);
+    if (read_err) {
+        fprintf(stderr, "virt: --memory '%s:%s': error reading image file\n",
+                path.c_str(), file.c_str());
+        exit(1);
+    }
+
+    // Pack the bytes into words, big-endian per word (see above).
+    const uint32_t bytes_per_word = (width + 7) / 8;
+    const size_t nwords = (bytes.size() + bytes_per_word - 1) / bytes_per_word;
+    if (nwords > depth) {
+        fprintf(stderr,
+                "virt: --memory '%s:%s': image file is %zu bytes (%zu words)"
+                " but the memory holds only %u words\n",
+                path.c_str(), file.c_str(), bytes.size(), nwords, depth);
+        exit(1);
+    }
+
+    // Zero the whole memory first: the override replaces any baked-in
+    // image, and never-written words read 0.
+    for (uint32_t i = 0; i < depth; i++) {
+        void* p = var->datapAdjustIndex((void*)var->datap(), 1, range.low() + (int)i);
+        memset(p, 0, entsz);
+    }
+    for (size_t i = 0; i < nwords; i++) {
+        uint64_t word = 0;
+        for (size_t b = 0; b < bytes_per_word; b++) {
+            size_t idx = i * bytes_per_word + b;
+            uint8_t byte = idx < bytes.size() ? bytes[idx] : 0;
+            word = (word << 8) | byte;
+        }
+        void* p = var->datapAdjustIndex((void*)var->datap(), 1, range.low() + (int)i);
+        // Little-endian within the element (Verilator's storage order);
+        // bits above the word width are already zero.
+        uint8_t le[8];
+        for (uint32_t b = 0; b < entsz && b < 8; b++) le[b] = (uint8_t)(word >> (8 * b));
+        memcpy(p, le, entsz);
+    }
+    if (trace) {
+        fprintf(stderr, "[virt] loaded %zu bytes into memory %s\n", bytes.size(),
+                path.c_str());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Main
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -405,6 +553,7 @@ int main(int argc, char** argv) {
     std::string vcd_path;
     uint64_t max_cycles = ~0ull;
     bool trace = false;
+    std::vector<std::pair<std::string, std::string>> memory_overrides;
 
     // Flag values may be given either as `--flag=value` or `--flag value`
     // (the latter is what `virt run` forwards when invoked as
@@ -425,6 +574,17 @@ int main(int argc, char** argv) {
             vcd_path = value_of("--vcd", i);
         } else if (a.rfind("--cycles=", 0) == 0 || a == "--cycles") {
             max_cycles = strtoull(value_of("--cycles", i).c_str(), nullptr, 0);
+        } else if (a.rfind("--memory=", 0) == 0 || a == "--memory" || a == "-m") {
+            std::string spec = value_of("--memory", i);
+            size_t colon = spec.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
+                fprintf(stderr,
+                        "virt: --memory expects PATH:FILE (got '%s'), where PATH is a memory"
+                        " component path like top.cpu.ram\n",
+                        spec.c_str());
+                exit(2);
+            }
+            memory_overrides.push_back({spec.substr(0, colon), spec.substr(colon + 1)});
         } else if (a == "--trace") {
             trace = true;
         } else if (a == "--fps") {
@@ -432,7 +592,7 @@ int main(int argc, char** argv) {
         } else if (a == "--fps-no-cap") {
             fps_no_cap = true;
         } else if (a == "-h" || a == "--help") {
-            printf("usage: %s [--flash=<FILE>] [--vcd=<FILE>] [--trace] [--cycles=<N>] [--fps] [--fps-no-cap]\n", argv[0]);
+            printf("usage: %s [--flash=<FILE>] [-m/--memory=PATH:FILE]... [--vcd=<FILE>] [--trace] [--cycles=<N>] [--fps] [--fps-no-cap]\n", argv[0]);
             return 0;
         }
         // Unknown flags are ignored (Verilator also consumes +args).
@@ -516,6 +676,17 @@ int main(int argc, char** argv) {
     // sample here as well.  `cycles` is still 0, so a trace line for
     // this sample shares its cycle number with the first post-posedge
     // sample.
+    //
+    // The first eval also runs the generated `initial` blocks (memory
+    // images, $readmemh): --memory overrides are applied after it, so
+    // they replace the baked-in image contents, then one more eval
+    // settles the design's outputs over the new memory contents.
+    top->clock = 0;
+    top->eval();
+    for (size_t i = 0; i < memory_overrides.size(); i++) {
+        load_memory_override(top, memory_overrides[i].first, memory_overrides[i].second, trace);
+    }
+    if (!memory_overrides.empty()) top->eval();
     top->clock = 0;
     top->eval();
     emit_debug();

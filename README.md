@@ -45,6 +45,7 @@ The produced binary is named `build/${TOP}`.
 | Flag | Meaning |
 |------|---------|
 | `--flash=<FILE>` | Preload the emulated flash from FILE (up to 16 MiB). |
+| `-m`/`--memory PATH:FILE` | Preload the memory at component path PATH (e.g. `top.cpu.ram`) with the raw binary FILE, overriding any `@image` annotation. Repeatable. |
 | `--cycles=<N>` | Stop after N emulated clock cycles. |
 | `--vcd=<FILE>` | Record a VCD waveform trace. |
 | `--trace` | Log device traffic (SPI transactions, UART bytes) to stderr. |
@@ -77,6 +78,15 @@ from a pass).  Interactive runs end with Ctrl+C (code 0), or — on the
 - `virt build` runs Verilator with `--prefix Vvirt`, so the generated C++
   class is always `Vvirt` regardless of the top module's name.  This lets
   the fixed harnesses work for any design.
+- `virt build` passes Verilator `--public-flat-rw`, so every signal is
+  registered in Verilator's runtime scope tables.  That is what lets the
+  harness find memories by hierarchical name at startup and preload them
+  with `--memory` (like `vir run`'s `--memory PATH:FILE`): the override
+  replaces whatever `@image` annotation was baked into the generated
+  Verilog — the whole memory is zeroed, then words are packed from the
+  file's bytes exactly like `@image` (big-endian within each word; a
+  trailing partial word is left-aligned; words past the file's end read
+  0).  No rebuild is needed to change the image.
 - `sim.cpp` implements the board side of the `virt::Virt` port contract:
   it decodes UART frames on `tx`, shifts keystrokes into `rx`, and models
   the SPI flash device on `spi_ck`/`spi_cs`/`spi_mosi`/`spi_miso`.
