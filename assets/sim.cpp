@@ -58,21 +58,21 @@
 // Clocking and baud
 // ─────────────────────────────────────────────────────────────────────────
 
-static const uint64_t CLOCK_HZ   = 48'000'000; // virt::Virt clock
+static const uint64_t CLOCK_HZ   = 1'000'000; // virt::Virt clock
 static const uint64_t BAUD       = 115'200;    // fixed 115200 8N1
 static const uint64_t FLASH_SIZE = 1ull << 24; // 16 MiB
 
 // Baud timing, exact:
-//   cycles per bit = CLOCK_HZ / BAUD = 48000000 / 115200 = 1250 / 3.
-// We count time in *ticks* of 1/3 cycle.  One clock cycle advances the
-// tick counter by 3; one bit-time is exactly 1250 ticks.  All sample
-// points are therefore exact integers — no long-run drift.
-static const uint64_t TICKS_PER_CYCLE = 3;
-static const uint64_t TICKS_PER_BIT   = 1250;
+//   cycles per bit = CLOCK_HZ / BAUD = 1000000 / 115200 = 625 / 72.
+// We count time in *ticks* of 1/72 cycle.  One clock cycle advances
+// the tick counter by 72; one bit-time is exactly 625 ticks.  All
+// sample points are therefore exact integers — no long-run drift.
+static const uint64_t TICKS_PER_CYCLE = 72;
+static const uint64_t TICKS_PER_BIT   = 625;
 
 // Simulation time reported to Verilator.  The VCD is declared in
-// picoseconds ($timescale 1ps), so advance one 20834 ps clock period
-// (10417 ps per half cycle ≈ 48 MHz) per emulated cycle.
+// picoseconds ($timescale 1ps), so advance one 1000000 ps clock
+// period (500000 ps per half cycle = 1 MHz) per emulated cycle.
 static uint64_t sim_time_ps = 0;
 double sc_time_stamp() { return (double)sim_time_ps; }
 
@@ -288,7 +288,7 @@ struct SpiFlash {
 // TX: decode the design's transmission on `tx` (design → host stdout).
 struct UartTx {
     enum State { IDLE, RECEIVING } state = IDLE;
-    uint64_t t = 0;      // tick counter (1 tick = 1/3 cycle)
+    uint64_t t = 0;      // tick counter (1 tick = 1/72 cycle)
     uint64_t next = 0;   // tick count of the next sample point
     int      bit = 0;    // sample index: 0 = start, 1..8 = data, 9 = stop
     uint8_t  data = 0;
@@ -535,14 +535,14 @@ int main(int argc, char** argv) {
         top->spi_miso = flash.miso_active() ? flash.miso_value() : 0;
         top->eval();
         flash.step(top->spi_cs, top->spi_ck, top->spi_mosi);
-        sim_time_ps += 10417;
+        sim_time_ps += 1000000;
         if (tfp) tfp->dump(sim_time_ps);
 
         // ── High phase (posedge: the design samples rx / spi_miso here) ──
         top->clock = 1;
         top->eval();
         flash.step(top->spi_cs, top->spi_ck, top->spi_mosi);
-        sim_time_ps += 10417;
+        sim_time_ps += 1000000;
         if (tfp) tfp->dump(sim_time_ps);
 
         // ── Per-cycle emulation ──
